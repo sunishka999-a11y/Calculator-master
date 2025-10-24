@@ -1,0 +1,407 @@
+# Calculator-Manager
+
+Simple Flask web app that:
+- performs arithmetic calculations,
+- saves each calculation to an SQLite history,
+- allows search, delete, and pin operations,
+- provides a small REST API to integrate with other apps.
+
+## Requirements
+- Python 3.8+
+- pip
+
+## Install & run
+1. Create venv (optional):
+   python -m venv venv
+   source venv/bin/activate   # Linux/Mac
+   venv\Scripts\activate      # Windows
+
+2. Install:
+   pip install -r requirements.txt
+
+3. Run:
+   export FLASK_APP=app.py
+   export FLASK_ENV=development   # optional
+   flask run
+   # or simply: python app.py
+
+4. Open http://127.0.0.1:5000
+
+## Tests
+Install pytest and run:
+   pytest
+requirements.txt
+Flask==2.3.2
+Flask-Cors==3.0.10
+pytest==7.4.0
+
+app.py
+import sqlite3
+from flask import Flask, g, jsonify, request, render_template, abort
+from flask_cors import CORS
+from datetime import datetime
+import ast
+import operator
+
+DB_PATH = "calculations.db"
+
+app = Flask(__name__, template_folder="templates", static_folder="static")
+CORS(app)
+
+
+# ---------- DB helpers ----------
+def get_db():
+    db = getattr(g, "_database", None)
+    if db is None:
+        db = g._database = sqlite3.connect(DB_PATH)
+        db.row_factory = sqlite3.Row
+    return db
+
+def init_db():
+    with app.app_context():
+        db = get_db()
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS calculations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            expr TEXT NOT NULL,
+            result TEXT NOT NULL,
+            pinned INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        """)
+        db.commit()
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, "_database", None)
+    if db is not None:
+        db.close()
+
+
+# ---------- Safe eval ----------
+# We'll implement a small safe evaluator for arithmetic expressions.
+ALLOWED_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+def safe_eval(expr: str):
+    """
+    Safely evaluate arithmetic expression containing numbers and + - * / % ** and parentheses.
+    Raises ValueError on unsupported nodes or bad input.
+    """
+    node = ast.parse(expr, mode='eval')
+    def _eval(n):
+        if isinstance(n, ast.Expression):
+            return _eval(n.body)
+        if isinstance(n, ast.Num):  # For Python <3.8
+            return n.n
+        if hasattr(ast, "Constant") and isinstance(n, ast.Constant):  # py3.8+
+            if isinstance(n.value, (int, float)):
+                return n.value
+            else:
+                raise ValueError("Unsupported constant")
+        if isinstance(n, ast.BinOp):
+            op_type = type(n.op)
+            if op_type not in ALLOWED_OPERATORS:
+                raise ValueError("Operator not allowed")
+            left = _eval(n.left)
+            right = _eval(n.right)
+            return ALLOWED_OPERATORS[op_type](left, right)
+        if isinstance(n, ast.UnaryOp):
+            op_type = type(n.op)
+            if op_type not in ALLOWED_OPERATORS:
+                raise ValueError("Operator not allowed")
+            operand = _eval(n.operand)
+            return ALLOWED_OPERATORS[op_type](operand)
+        if isinstance(n, ast.Call):
+            raise ValueError("Function calls not allowed")
+        raise ValueError(f"Unsupported expression: {type(n).__name__}")
+    return _eval(node)
+
+
+# ---------- Routes ----------
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/calc", methods=["POST"])
+def api_calc():
+    """
+    POST JSON: { "expr": "2+2*3" }
+    Returns saved record.
+    """
+    data = request.get_json()
+    if not data or "expr" not in data:
+        return jsonify({"error": "Missing 'expr' in JSON"}), 400
+    expr = data["expr"].strip()
+    if not expr:
+        return jsonify({"error": "Empty expression"}), 400
+    try:
+        val = safe_eval(expr)
+    except Exception as e:
+        return jsonify({"error": f"Invalid expression: {str(e)}"}), 400
+
+    result_str = str(val)
+    created_at = datetime.utcnow().isoformat()
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO calculations (expr, result, pinned, created_at) VALUES (?, ?, 0, ?)",
+        (expr, result_str, created_at)
+    )
+    db.commit()
+    new_id = cur.lastrowid
+    row = db.execute("SELECT * FROM calculations WHERE id = ?", (new_id,)).fetchone()
+    return jsonify(dict(row)), 201
+
+
+@app.route("/api/history", methods=["GET"])
+def api_history():
+    """
+    Query params:
+      q: search expression text (optional)
+      limit: int
+      pinned_first: 1 or 0 (optional)
+    """
+    q = request.args.get("q", "").strip()
+    limit = request.args.get("limit", type=int)
+    pinned_first = request.args.get("pinned_first", default="1")
+    sql = "SELECT * FROM calculations"
+    params = []
+    if q:
+        sql += " WHERE expr LIKE ? OR result LIKE ?"
+        like = f"%{q}%"
+        params.extend([like, like])
+    if pinned_first == "1":
+        sql += " ORDER BY pinned DESC, id DESC"
+    else:
+        sql += " ORDER BY id DESC"
+    if limit:
+        sql += " LIMIT ?"
+        params.append(limit)
+    db = get_db()
+    rows = db.execute(sql, params).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/history/<int:calc_id>", methods=["DELETE"])
+def api_delete(calc_id):
+    db = get_db()
+    cur = db.execute("DELETE FROM calculations WHERE id = ?", (calc_id,))
+    db.commit()
+    if cur.rowcount == 0:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify({"deleted": calc_id})
+
+
+@app.route("/api/history/<int:calc_id>/pin", methods=["POST"])
+def api_pin(calc_id):
+    db = get_db()
+    cur = db.execute("SELECT pinned FROM calculations WHERE id = ?", (calc_id,))
+    row = cur.fetchone()
+    if not row:
+        return jsonify({"error": "Not found"}), 404
+    new_pin = 0 if row["pinned"] else 1
+    db.execute("UPDATE calculations SET pinned = ? WHERE id = ?", (new_pin, calc_id))
+    db.commit()
+    row = db.execute("SELECT * FROM calculations WHERE id = ?", (calc_id,)).fetchone()
+    return jsonify(dict(row))
+
+
+# Health route
+@app.route("/api/health")
+def health():
+    return jsonify({"status": "ok", "time": datetime.utcnow().isoformat()})
+
+
+if __name__ == "__main__":
+    init_db()
+    app.run(debug=True)
+
+templates/index.html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Calculator Manager</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="stylesheet" href="/static/css/style.css" />
+  </head>
+  <body>
+    <div class="container">
+      <h1>Calculator-Manager</h1>
+      <div class="calculator">
+        <input id="expr" placeholder="Enter expression, e.g. (2+3)*4" />
+        <button id="calcBtn">Calculate & Save</button>
+        <div id="result" class="result"></div>
+      </div>
+
+      <div class="controls">
+        <input id="search" placeholder="Search history..." />
+        <button id="searchBtn">Search</button>
+        <button id="refreshBtn">Refresh</button>
+      </div>
+
+      <h2>History</h2>
+      <ul id="history"></ul>
+    </div>
+
+    <script src="/static/js/app.js"></script>
+  </body>
+</html>
+
+static/js/app.js
+async function postJSON(url, data) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify(data)
+  });
+  return res;
+}
+
+async function fetchJSON(url) {
+  const res = await fetch(url);
+  return res.json();
+}
+
+function createItemHTML(item) {
+  const li = document.createElement("li");
+  li.className = "history-item";
+  li.dataset.id = item.id;
+  li.innerHTML = `
+    <div class="left">
+      <div class="expr">${item.expr}</div>
+      <div class="resulttext">= ${item.result} <span class="meta">#${item.id} ${item.created_at.split('T')[0]}</span></div>
+    </div>
+    <div class="actions">
+      <button class="pin-btn">${item.pinned ? "Unpin" : "Pin"}</button>
+      <button class="use-btn">Use</button>
+      <button class="del-btn">Delete</button>
+    </div>
+  `;
+  li.querySelector(".pin-btn").addEventListener("click", () => togglePin(item.id, li));
+  li.querySelector(".del-btn").addEventListener("click", () => deleteItem(item.id, li));
+  li.querySelector(".use-btn").addEventListener("click", () => {
+    document.getElementById("expr").value = item.expr;
+    document.getElementById("expr").focus();
+  });
+  if (item.pinned) {
+    li.classList.add("pinned");
+  }
+  return li;
+}
+
+async function togglePin(id, li) {
+  const res = await fetch(`/api/history/${id}/pin`, {method:"POST"});
+  if (res.ok) {
+    refreshHistory();
+  } else {
+    alert("Error toggling pin");
+  }
+}
+
+async function deleteItem(id, li) {
+  if (!confirm("Delete this calculation?")) return;
+  const res = await fetch(`/api/history/${id}`, {method:"DELETE"});
+  if (res.ok) {
+    li.remove();
+  } else {
+    alert("Delete failed");
+  }
+}
+
+async function refreshHistory(q="") {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  params.set("pinned_first", "1");
+  const rows = await fetchJSON("/api/history?" + params.toString());
+  const ul = document.getElementById("history");
+  ul.innerHTML = "";
+  rows.forEach(r => ul.appendChild(createItemHTML(r)));
+}
+
+document.getElementById("calcBtn").addEventListener("click", async () => {
+  const expr = document.getElementById("expr").value;
+  if (!expr.trim()) return alert("Enter an expression");
+  const res = await postJSON("/api/calc", {expr});
+  if (!res.ok) {
+    const obj = await res.json();
+    alert("Error: " + (obj.error || "unknown"));
+    return;
+  }
+  const obj = await res.json();
+  document.getElementById("result").innerText = obj.result;
+  document.getElementById("expr").value = "";
+  refreshHistory();
+});
+
+document.getElementById("searchBtn").addEventListener("click", () => {
+  const q = document.getElementById("search").value;
+  refreshHistory(q);
+});
+document.getElementById("refreshBtn").addEventListener("click", () => refreshHistory());
+
+window.addEventListener("load", () => {
+  refreshHistory();
+});
+
+static/css/style.css
+body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; background:#f6f7fb; color:#111; padding:30px; }
+.container { max-width:820px; margin:0 auto; background:white; padding:20px; border-radius:10px; box-shadow:0 4px 18px rgba(0,0,0,0.06); }
+h1 { margin-top:0; }
+.calculator { display:flex; gap:8px; align-items:center; }
+.calculator input { flex:1; padding:10px; font-size:16px; border:1px solid #ddd; border-radius:6px; }
+.calculator button { padding:10px 14px; border:none; border-radius:6px; cursor:pointer; background:#2b8cff; color:white; }
+.result { margin-left:12px; font-weight:600; }
+.controls { margin-top:12px; display:flex; gap:8px; margin-bottom:8px; }
+.controls input { flex:1; padding:8px;border-radius:6px;border:1px solid #ddd;}
+.controls button { padding:8px 10px;border-radius:6px;border:none;background:#eee;cursor:pointer;}
+ul#history { list-style:none; padding:0; margin:0; }
+.history-item { display:flex; justify-content:space-between; padding:10px; border-bottom:1px solid #f0f0f0; align-items:center; }
+.history-item .left { max-width:70%; }
+.history-item .expr { font-weight:600; }
+.history-item .resulttext { color:#333; opacity:0.85; font-size:14px; }
+.history-item .actions button { margin-left:6px; padding:6px 8px; border-radius:6px; border:none; cursor:pointer; }
+.history-item.pinned { background:#fff9e6; }
+.meta { font-size:12px; color:#666; margin-left:8px; }
+
+tests/test_api.py
+import os
+import tempfile
+import pytest
+from app import app, init_db, DB_PATH, get_db
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    # Use a temp DB for tests
+    dbfile = tmp_path / "test.db"
+    monkeypatch.setenv("FLASK_ENV", "testing")
+    from importlib import reload
+    # Ensure the DB_PATH in module points to tmp file
+    import app as myapp
+    myapp.DB_PATH = str(dbfile)
+    myapp.init_db()
+    with myapp.app.test_client() as client:
+        yield client
+
+def test_calc_and_history(client):
+    rv = client.post("/api/calc", json={"expr":"2+3*4"})
+    assert rv.status_code == 201
+    data = rv.get_json()
+    assert "result" in data
+    assert data["result"] == "14"
+    # history
+    rv2 = client.get("/api/history")
+    assert rv2.status_code == 200
+    hist = rv2.get_json()
+    assert isinstance(hist, list)
+    assert len(hist) >= 1
+    assert hist[0]["expr"] == "2+3*4"
